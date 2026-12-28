@@ -1,0 +1,5 @@
+interface:
+  display_name: "Agent Craft"
+  short_description: "Write and test skills (SKILL.md, evals) and lint specs for project docs"
+policy:
+  allow_implicit_invocation: false

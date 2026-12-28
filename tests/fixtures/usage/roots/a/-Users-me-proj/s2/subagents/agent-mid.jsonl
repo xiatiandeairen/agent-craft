@@ -1,0 +1,2 @@
+{"type":"user","timestamp":"2026-01-11T09:01:30.000Z","isSidechain":true,"message":{"role":"user","content":"look one thing up"}}
+{"type":"assistant","timestamp":"2026-01-11T09:01:31.000Z","isSidechain":true,"message":{"id":"d1","model":"claude-test-1","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":77,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}}}}

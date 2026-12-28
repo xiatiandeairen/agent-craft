@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""skill 和 lint 规范的机器检查：每项输出一行 `PASS|FAIL|WARN|SKIP <项> <位置> <说明>`，有 FAIL 时退出码 1；WARN 要人判断，不影响退出码。
+
+用法: check <路径>...
+  含 SKILL.md 的目录：查这个 skill。
+  .md 文件：当 lint 规范查。
+  其他目录：查其中所有 SKILL.md 所在的 skill。
+
+skill 的检查项（点号前是环节，只用来分组）：
+  发现·元数据    name 等于目录名（或 ~/.claude/skills、~/.agents/skills 下同名链接指向这里），1～64 个小写字母、数字或单个连字符；description 1～1024 个字符
+  发现·一份源    ~/.claude/skills/<名>、~/.agents/skills/<名> 存在时解析到这个目录
+  读正文·篇幅    SKILL.md 正文 ≤ 500 行；超过 100 行的附属 md（assets/ scripts/ evals/ agents/ 下的除外）前 10 行有以"目录"开头的行
+  读正文·目录    根目录的文件只有 SKILL.md；scripts/ references/ assets/ evals/ agents/ 以外的子目录，SKILL.md 里要写到它
+  读正文·一层    附属 md 链接到的其他附属 md，从 SKILL.md 也直达：SKILL.md 链接或写出它的路径，或它列在 SKILL.md 链接的 README.md（目录页）里、和目录页同在一个目录下
+  读正文·孤立    每个附属 md（assets/ scripts/ 下的除外）都从 SKILL.md 直达（同上）；没有时 WARN
+  读正文·链接    SKILL.md 和附属 md 里的相对 Markdown 链接都指向存在的文件
+  改版·evals     skill 目录下的 evals/evals.json，没有时找所在仓库根的 evals/evals.json（独立仓库的 skill）；
+                 形如 {"skill_name", "evals": [...]}，skill_name 等于 name；场景各有 id、expect，id 不重复，
+                 或 evals 为空且顶层有 note；skill 目录下的 evals/ 里只有 evals.json、files/ 和 evals.json 提到文件名的材料；
+                 场景超过 4 条时 WARN（上限是假设值，见 references/eval.md）
+lint 规范的检查项（见 references/lint-spec.md）：
+  规范·四块      二级标题依次是 用途、收什么、每条的形状、骨架（骨架可省），没有别的二级标题
+  规范·样例      「每条的形状」下至少一个 ### 小节，每个小节都有以"合格："开头的行；没有"违例："开头的行时 WARN（没见过真实违例就先空着）
+语义和行为不在这里，按 SKILL.md 的「写法」「五条检查」、references/form.md、references/lint-spec.md 自查和评测。"""
+import json, re, subprocess, sys
+from pathlib import Path
+
+ROOT_DIRS = {"scripts", "references", "assets", "evals", "agents"}
+MAX_SCENARIOS = 4
+SPEC_BLOCKS = ("用途", "收什么", "每条的形状", "骨架")
+LINK = re.compile(r"\]\(([^)\s]+)\)")
+RESULTS = []
+
+
+def out(state, item, where, detail=""):
+    RESULTS.append(state)
+    print(f"{state} {item} {where} {detail}".rstrip())
+
+
+def frontmatter(text):
+    """Parse the leading --- block: single-line values plus `>`/`|` block scalars. Returns (fields, body)."""
+    lines = text.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end is None:
+        return {}, text
+    fields, key = {}, None
+    for line in lines[1:end]:
+        m = re.match(r"^([A-Za-z_-]+):\s*(.*)$", line)
+        if m:
+            key, value = m.group(1), m.group(2).strip()
+            fields[key] = "" if value in (">", "|", ">-", "|-") else value.strip("'\"")
+        elif key and line.startswith((" ", "\t")):
+            fields[key] = (fields[key] + " " + line.strip()).strip()
+    return fields, "\n".join(lines[end + 1:])
+
+
+def links(path):
+    """Relative link targets in a Markdown file, without anchors; skips URLs and placeholders."""
+    found = []
+    for target in LINK.findall(path.read_text(errors="replace")):
+        target = target.split("#")[0]
+        if not target or re.match(r"^[a-z]+:", target) or "<" in target or "{" in target:
+            continue
+        found.append(target)
+    return found
+
+
+def check_pointers(md, repo):
+    for target in links(md):
+        if not ((md.parent / target).exists() or (repo and (repo / target).exists())):
+            out("FAIL", "读正文·链接", md, f"链接指向不存在的 {target}")
+
+
+def attached_mds(skill):
+    return sorted(p for p in skill.rglob("*.md")
+                  if p.name != "SKILL.md" and p.relative_to(skill).parts[0] not in ("evals", "agents", "assets", "scripts"))
+
+
+def check_skill(skill, repo):
+    skill_md = skill / "SKILL.md"
+    fields, body = frontmatter(skill_md.read_text(errors="replace"))
+    name, desc = fields.get("name", ""), fields.get("description", "")
+    installed = any((Path(h).expanduser() / name).resolve() == skill.resolve()
+                    for h in ("~/.claude/skills", "~/.agents/skills")) if name else False
+    ok_name = (name == skill.name or installed) and re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", name or "-") and len(name) <= 64
+    out("PASS" if ok_name else "FAIL", "发现·元数据", skill_md,
+        "" if ok_name else f"name `{name}` 既不等于目录名 `{skill.name}`，也没有同名的安装链接指向这里")
+    ident = name if re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", name or "-") else skill.name
+    out("PASS" if 1 <= len(desc) <= 1024 else "FAIL", "发现·元数据", skill_md, f"description {len(desc)} 字符")
+
+    for home in ("~/.claude/skills", "~/.agents/skills"):
+        inst = Path(home).expanduser() / skill.name
+        if inst.exists() or inst.is_symlink():
+            same = inst.resolve() == skill.resolve()
+            out("PASS" if same else "FAIL", "发现·一份源", inst, "" if same else f"解析到 {inst.resolve()}，不是 {skill.resolve()}")
+
+    n = len(body.strip("\n").split("\n"))
+    out("PASS" if n <= 500 else "FAIL", "读正文·篇幅", skill_md, f"正文 {n} 行")
+    mds = attached_mds(skill)
+    for md in mds:
+        lines = md.read_text(errors="replace").split("\n")
+        if len(lines) > 100 and not any(l.startswith("目录") for l in lines[:10]):
+            out("FAIL", "读正文·篇幅", md, f"{len(lines)} 行，开头没有目录")
+
+    skill_text = skill_md.read_text(errors="replace")
+    extra = [p.name for p in skill.iterdir()
+             if not p.name.startswith(".") and p.name != "SKILL.md"
+             and not (p.is_dir() and (p.name in ROOT_DIRS or re.search(rf"(?<![\w/-]){re.escape(p.name)}/", skill_text)))]
+    out("PASS" if not extra else "FAIL", "读正文·目录", skill, "" if not extra else "根目录多出（子目录要在 SKILL.md 里写到）：" + "、".join(sorted(extra)))
+
+    md_set = {m.resolve() for m in mds}
+    linked = {(skill / t).resolve() for t in links(skill_md)}
+    direct = linked | {m.resolve() for m in mds if m.relative_to(skill).as_posix() in skill_text}
+    for index in [m for m in mds if m.name == "README.md" and m.resolve() in direct]:
+        listed = {(index.parent / t).resolve() for t in links(index)}
+        direct |= {t for t in listed if index.parent.resolve() in t.parents}
+    for md in mds:
+        for target in links(md):
+            t = (md.parent / target).resolve()
+            if t in md_set and t != md.resolve() and t not in direct:
+                out("FAIL", "读正文·一层", md, f"链接到 {target}，它从 SKILL.md 不能直达")
+
+    for md in mds:
+        if md.resolve() not in direct:
+            out("WARN", "读正文·孤立", md, "从 SKILL.md 不能直达；给人看的说明可保留")
+
+    for md in [skill_md, *mds]:
+        check_pointers(md, repo)
+
+    check_evals(skill, ident, repo)
+
+
+def check_evals(skill, ident, repo):
+    ev = skill / "evals"
+    f = ev / "evals.json"
+    if not f.exists() and repo and repo != skill and (repo / "evals/evals.json").exists():
+        ev, f = None, repo / "evals/evals.json"
+    if not f.exists():
+        seen = [d / "evals" for d in (skill, repo) if d and (d / "evals").is_dir()]
+        others = [f"{p.parent.name}/{p.name}" for d in seen for p in d.iterdir() if not p.name.startswith(".")]
+        out("FAIL", "改版·evals", skill / "evals/evals.json",
+            "skill 目录和仓库根都没有 evals/evals.json" + (f"；现有 {'、'.join(others)}" if others else ""))
+        return
+    try:
+        data = json.loads(f.read_text())
+    except json.JSONDecodeError as e:
+        out("FAIL", "改版·evals", f, f"不是合法 JSON：{e}")
+        return
+    if not isinstance(data, dict) or data.get("skill_name") != ident or not isinstance(data.get("evals"), list):
+        out("FAIL", "改版·evals", f, f"顶层要是 {{\"skill_name\": \"{ident}\", \"evals\": [...]}}")
+        return
+    scenarios, problems = data["evals"], []
+    if not scenarios and not data.get("note"):
+        problems.append("evals 为空但没有顶层 note")
+    ids = [s.get("id") for s in scenarios if isinstance(s, dict)]
+    if len(ids) != len(set(ids)):
+        problems.append("id 有重复")
+    for i, s in enumerate(scenarios):
+        missing = [k for k in ("id", "expect") if not isinstance(s, dict) or not s.get(k)]
+        if missing:
+            problems.append(f"第 {i + 1} 条缺 {'、'.join(missing)}")
+    text = f.read_text()
+    stray = [p.name for p in (ev.iterdir() if ev else [])
+             if p.name not in ("evals.json", "files") and not p.name.startswith(".") and p.name not in text]
+    if stray:
+        problems.append("evals/ 里有 evals.json 没提到的：" + "、".join(stray))
+    out("PASS" if not problems else "FAIL", "改版·evals", f, "；".join(problems) or f"{len(scenarios)} 条场景")
+    if len(scenarios) > MAX_SCENARIOS:
+        out("WARN", "改版·evals", f, f"{len(scenarios)} 条场景，超过 {MAX_SCENARIOS} 条：先试着合并，合不了在交付里写明为什么")
+
+
+def check_spec(md):
+    lines = md.read_text(errors="replace").split("\n")
+    fence, h2 = False, []
+    for i, line in enumerate(lines):
+        if line.startswith("```"):
+            fence = not fence
+        elif not fence and line.startswith("## "):
+            h2.append((i, line[3:].strip()))
+    titles = [t for _, t in h2]
+    expected = [b for b in SPEC_BLOCKS if b in titles or b != "骨架"]
+    ok = titles == expected
+    out("PASS" if ok else "FAIL", "规范·四块", md,
+        "" if ok else f"二级标题是 {'、'.join(titles) or '（无）'}，要依次是 {'、'.join(SPEC_BLOCKS)}（骨架可省）")
+    starts = [i for i, t in h2 if t == "每条的形状"]
+    if not starts:
+        return
+    start = starts[0]
+    end = next((i for i, _ in h2 if i > start), len(lines))
+    kinds, cur = [], None
+    for line in lines[start + 1:end]:
+        if line.startswith("### "):
+            cur = [line[4:].strip(), False, False]
+            kinds.append(cur)
+        elif cur:
+            body = line.strip().lstrip("-* ").strip()
+            cur[1] = cur[1] or body.startswith("合格：")
+            cur[2] = cur[2] or body.startswith("违例：")
+    if not kinds:
+        out("FAIL", "规范·样例", md, "「每条的形状」下没有 ### 小节")
+    for kind, good, bad in kinds:
+        if not good:
+            out("FAIL", "规范·样例", md, f"{kind} 缺合格样例")
+        elif not bad:
+            out("WARN", "规范·样例", md, f"{kind} 没有违例样例：见过真实违例后补，不编")
+        else:
+            out("PASS", "规范·样例", md, kind)
+
+
+def git_root(p):
+    r = subprocess.run(["git", "-C", str(p), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return Path(r.stdout.strip()) if r.returncode == 0 else None
+
+
+def tracked(repo, pattern):
+    r = subprocess.run(["git", "-C", str(repo), "ls-files", "--cached", "--others", "--exclude-standard",
+                        f"*{pattern}", pattern], capture_output=True, text=True)
+    if r.returncode != 0:
+        return sorted(p for p in repo.rglob(pattern) if "evals/files" not in p.as_posix())
+    return sorted({repo / l for l in r.stdout.split("\n")
+                   if l and Path(l).name == pattern and "evals/files/" not in l})
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if len(sys.argv) >= 2 else 64
+    for arg in sys.argv[1:]:
+        p = Path(arg).expanduser().resolve()
+        if (p / "SKILL.md").exists():
+            check_skill(p, git_root(p))
+        elif p.is_file() and p.suffix == ".md":
+            check_spec(p)
+        elif p.is_dir():
+            skills = tracked(p, "SKILL.md")
+            for s in skills:
+                check_skill(s.parent, git_root(p) or p)
+            if not skills:
+                out("SKIP", "全部", p, "没有 SKILL.md")
+        else:
+            out("FAIL", "参数", p, "不是 skill 目录、规范文件或目录")
+    return 1 if "FAIL" in RESULTS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

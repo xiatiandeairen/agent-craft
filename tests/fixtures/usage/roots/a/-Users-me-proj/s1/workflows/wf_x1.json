@@ -1,0 +1,17 @@
+{
+ "runId": "wf_x1",
+ "agentCount": 2,
+ "totalTokens": 4000,
+ "workflowProgress": [
+  {
+   "type": "agent",
+   "agentId": "w1",
+   "tokens": 1500
+  },
+  {
+   "type": "agent",
+   "agentId": "w2",
+   "tokens": 2500
+  }
+ ]
+}

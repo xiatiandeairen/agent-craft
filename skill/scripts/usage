@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""量 Claude Code 会话的用量：只给事实，不换算成钱或额度，不判断哪一段归哪个 skill。
+
+用法:
+  usage <skill>... [--since YYYY-MM-DD | --days N] [--root <目录>]...
+      找出这段时间里调用过这些 skill 的会话，把每个会话按 skill 调用时刻切成段，一段一行。
+  usage --session <会话.jsonl>
+      一个会话的全部段，外加它的每个子 agent 一行。
+
+输出：一行一个 JSON 对象，`kind` 是 segment、agent 或 scan；最后一行总是 scan，写明扫了什么、跳过什么。
+  segment  从一次 skill 调用（含发出调用的那次请求）到下一次调用之前。第一次调用之前有请求时，另出一段，skill 为 null。
+           main 是主会话，agents 是这一段里启动的子 agent 的合计。
+  agent    一个子 agent：via 是 agent（Agent 工具开的）或 workflow（Workflow 开的，另带 workflow 编号）。
+  scan     根目录、扫到和命中的会话数、跳过的文件和原因、用到的倍率；
+           bad_lines 是看着含用量或调用、却解析不了的行数，别的坏行不读也不数。
+
+每个数怎么算：
+  turns        请求数。一次请求在记录里拆成几行、共用一个 message id，只算一次，用量取最后一行。
+  *_ctx        一次请求的上下文大小：新输入＋缓存写＋缓存读。start 是第一次请求，end 是最后一次，peak 是最大的。
+               子 agent 的 end_ctx＋last_output 就是 Agent 工具报的 subagent_tokens；
+               Workflow 给每个 agent 报的 tokens 比它的 end_ctx 多几个 token（2026-12-27 实测 48 个 agent，多 2～24 个，原因没查清）。
+  usage        按模型分开累计：input、cache_write_5m、cache_write_1h、cache_read、output。
+  input_equiv  前后对比用的主数：input＋cache_write_5m×1.25＋cache_write_1h×2＋cache_read×该模型的倍率；output 不在里面。
+               倍率来自 platform.claude.com/docs/en/build-with-claude/prompt-caching（查于 2026-12-27）。
+               缓存读的倍率因模型不同，见 READ；表里没有的模型按 0.1 算。scan 里的 multipliers 写着这次每个模型用了多少，出了新模型先核对它。
+               记录里没分缓存写的档时全算 5 分钟档，scan 里的 cache_split_assumed 写有几次。
+  compactions  这一段里的压缩次数。
+  copied_turns 分叉出来的会话会带着原会话的请求和子 agent 记录。编号和时间都相同的请求只算一次，归创建最早的那个文件；
+               别的文件里这一段有几次这样的请求写在这里，不在 turns 和用量里。整段都是复制来的不输出，整个会话都是的不算命中。
+               scan 里的是这次一共略过几次，含子 agent 的。用 --session 看单个会话时不去重，里面有什么就算什么。
+  skill 调用   两种都认：Skill 工具调用（form 为 tool）；用户手敲的 /名字（form 为 typed，内置命令也在内）。
+
+根目录默认是 ~/.claude/projects 和 ~/.local/share/claude-accounts/*/projects，同一个目录只扫一次。
+时间段按记录里的时间戳算，默认最近 30 天。
+
+退出码：0 成功，没有命中也是 0（stderr 说明）；1 没有一个根目录或会话读得到；3 写法不对。"""
+import argparse, glob, json, os, re, sys
+from datetime import datetime, timedelta, timezone
+
+HOME = os.path.expanduser("~")
+MULT = {"cache_write_5m": 1.25, "cache_write_1h": 2}
+READ = [(0.025, r"(fable|mythos)-5-[12]"), (0.05, r"(opus|sonnet)-5-[56]")]
+READ_OTHER = 0.1
+SOURCE = "platform.claude.com/docs/en/build-with-claude/prompt-caching (2026-12-27)"
+KINDS = ("input", "cache_write_5m", "cache_write_1h", "cache_read", "output")
+TYPED = re.compile(r"<command-name>/?([^<\s]+)</command-name>")
+HINTS = (b'"usage"', b"<command-name>", b'"Skill"', b'"isCompactSummary"')
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        sys.stderr.write(f"usage: {message}\n")
+        sys.exit(3)
+
+
+class Scan:
+    def __init__(self):
+        self.roots, self.skipped = [], []
+        self.reads = {}  # 模型 → 用到的缓存读倍率
+        self.seen = set()  # 已经算过的请求和压缩，(编号, 时间)
+        self.scanned = self.matched = self.bad_lines = self.assumed = self.copied = 0
+
+    def skip(self, path, reason):
+        self.skipped.append({"path": path, "reason": reason})
+
+
+def emit(obj):
+    print(json.dumps(obj, ensure_ascii=False))
+
+
+def when(text):
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def read(path, scan, main):
+    """一个记录文件里的请求、skill 调用和压缩，各带时间。main 为真时不算留在主文件里的子 agent 行。"""
+    order, reqs, marks, compactions = [], {}, [], []
+    with open(path, "rb") as f:
+        for raw in f:
+            if not any(h in raw for h in HINTS):
+                continue
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                scan.bad_lines += 1
+                continue
+            if not isinstance(o, dict) or (main and o.get("isSidechain")):
+                continue
+            at = when(o.get("timestamp"))
+            if o.get("isCompactSummary"):
+                compactions.append(at)
+                continue
+            msg = o.get("message")
+            if not isinstance(msg, dict):
+                continue
+            if o.get("type") == "user":
+                found = TYPED.search(text_of(msg.get("content")))
+                if found and at:
+                    marks.append((at, found.group(1), "typed"))
+                continue
+            if o.get("type") != "assistant":
+                continue
+            u = msg.get("usage")
+            key = msg.get("id") or o.get("requestId") or f"line-{len(order)}"
+            if isinstance(u, dict):
+                if key not in reqs:
+                    order.append(key)
+                    reqs[key] = {"key": (key, at), "at": at}
+                reqs[key].update(usage=u, model=msg.get("model") or "unknown")
+            # 调用常写在这次请求靠后的一行里，时间比第一行晚；段从请求的第一行算起，这次请求才归新的一段
+            began = reqs[key]["at"] if key in reqs else at
+            if isinstance(msg.get("content"), list) and began:
+                for b in msg["content"]:
+                    if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Skill":
+                        name = (b.get("input") or {}).get("skill")
+                        if name:
+                            marks.append((began, name, "tool"))
+    marks.sort(key=lambda m: m[0])
+    return [reqs[k] for k in order], marks, [c for c in compactions if c]
+
+
+def born(path):
+    """文件的创建时间，用来认分叉的哪一份是原件；系统不给创建时间的用最后修改时间。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return 0
+    return getattr(st, "st_birthtime", st.st_mtime)
+
+
+def split(u, scan):
+    write = u.get("cache_creation_input_tokens") or 0
+    parts = u.get("cache_creation")
+    if isinstance(parts, dict):
+        w5, w1 = parts.get("ephemeral_5m_input_tokens") or 0, parts.get("ephemeral_1h_input_tokens") or 0
+    else:
+        w5, w1 = write, 0
+        scan.assumed += bool(write)
+    return {"input": u.get("input_tokens") or 0, "cache_write_5m": w5, "cache_write_1h": w1,
+            "cache_read": u.get("cache_read_input_tokens") or 0, "output": u.get("output_tokens") or 0}
+
+
+def ctx(u):
+    return (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
+
+
+def add(total, model, parts):
+    slot = total.setdefault(model, dict.fromkeys(KINDS, 0))
+    for k in KINDS:
+        slot[k] += parts[k]
+
+
+def read_mult(model):
+    return next((m for m, names in READ if re.search(names + r"(?!\d)", model)), READ_OTHER)
+
+
+def equiv(usage):
+    n = 0
+    for model, parts in usage.items():
+        n += parts["input"] + sum(parts[k] * m for k, m in MULT.items()) + parts["cache_read"] * read_mult(model)
+    return round(n, 1)
+
+
+def measure(reqs, scan):
+    usage, sizes = {}, []
+    for r in reqs:
+        add(usage, r["model"], split(r["usage"], scan))
+        sizes.append(ctx(r["usage"]))
+    scan.reads.update((m, read_mult(m)) for m, parts in usage.items() if parts["cache_read"])
+    return {"turns": len(reqs), "start_ctx": sizes[0] if sizes else 0, "end_ctx": sizes[-1] if sizes else 0,
+            "peak_ctx": max(sizes, default=0), "usage": usage, "input_equiv": equiv(usage)}
+
+
+def agents_of(session, scan):
+    """会话的子 agent：Agent 工具开的在 <会话>/subagents/，Workflow 开的在它下面的 workflows/wf_*/。"""
+    base = session[:-len(".jsonl")] + "/subagents"
+    found = [(p, None) for p in sorted(glob.glob(base + "/agent-*.jsonl"))]
+    found += [(p, os.path.basename(os.path.dirname(p))) for p in sorted(glob.glob(base + "/workflows/*/agent-*.jsonl"))]
+    out = []
+    for path, workflow in found:
+        try:
+            reqs, _, _ = read(path, scan, main=False)
+        except OSError as e:
+            scan.skip(path, f"读不了：{e.strerror}")
+            continue
+        if not reqs:
+            scan.skip(path, "子 agent 没有任何请求记录")
+            continue
+        fresh = [r for r in reqs if r["key"] not in scan.seen]
+        scan.copied += len(reqs) - len(fresh)
+        scan.seen.update(r["key"] for r in fresh)
+        if not fresh:
+            continue
+        reqs = fresh
+        meta = {}
+        try:
+            with open(path[:-len(".jsonl")] + ".meta.json") as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            pass
+        m = measure(reqs, scan)
+        start = min((r["at"] for r in reqs if r["at"]), default=None)
+        out.append({"kind": "agent", "session": session, "id": os.path.basename(path)[len("agent-"):-len(".jsonl")],
+                    "via": "workflow" if workflow else "agent", "workflow": workflow,
+                    "type": meta.get("agentType"), "start": start, **m,
+                    "last_output": reqs[-1]["usage"].get("output_tokens") or 0})
+    return out
+
+
+def segments(session, reqs, marks, compactions, agents, since, scan):
+    """按 skill 调用时刻切段；开头到第一次调用之前有请求时另出一段。"""
+    bounds = [(None, None, None)] + marks
+    out = []
+    for i, (start, skill, form) in enumerate(bounds):
+        end = bounds[i + 1][0] if i + 1 < len(bounds) else None
+
+        def inside(at):  # 没有时间戳的只归开头那一段
+            if at is None:
+                return start is None
+            return (start is None or at >= start) and (end is None or at < end)
+
+        held = [r for r in reqs if inside(r["at"])]
+        mine = [r for r in held if r["key"] not in scan.seen]
+        if start is None and not held:
+            continue
+        begun = start or min((r["at"] for r in held if r["at"]), default=None)
+        if since and (begun is None or begun < since):
+            continue
+        group = [a for a in agents if inside(a["start"])]
+        scan.copied += len(held) - len(mine)
+        if held and not mine and not group:
+            continue  # 整段都是从原会话带过来的
+        main = measure(mine, scan)
+        main["compactions"] = sum(1 for c in compactions if inside(c) and ("compact", c) not in scan.seen)
+        main["copied_turns"] = len(held) - len(mine)
+        usage = {}
+        for a in group:
+            for model, parts in a["usage"].items():
+                add(usage, model, parts)
+        out.append({"kind": "segment", "session": session, "skill": skill, "form": form,
+                    "start": stamp(begun), "end": stamp(end), "main": main,
+                    "agents": {"count": len(group), "workflow": sum(1 for a in group if a["via"] == "workflow"),
+                               "turns": sum(a["turns"] for a in group), "end_ctx_sum": sum(a["end_ctx"] for a in group),
+                               "usage": usage, "input_equiv": equiv(usage)}})
+    return out
+
+
+def stamp(at):
+    return at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if at else None
+
+
+def sessions(roots, since, scan):
+    seen = set()
+    for root in roots:
+        real = os.path.realpath(root)
+        if real in seen:
+            continue
+        seen.add(real)
+        if not os.path.isdir(real):
+            scan.skip(root, "根目录不存在")
+            continue
+        scan.roots.append(root)
+        for path in sorted(glob.glob(os.path.join(real, "*", "*.jsonl"))):
+            try:
+                if since and os.path.getmtime(path) < since.timestamp():
+                    continue  # 这个时间之后没再写过，里面不会有时间段内的调用
+            except OSError as e:
+                scan.skip(path, f"读不了：{e.strerror}")
+                continue
+            yield path
+
+
+def report(path, scan, since=None, wanted=None, detail=False):
+    try:
+        reqs, marks, compactions = read(path, scan, main=True)
+    except OSError as e:
+        scan.skip(path, f"读不了：{e.strerror}")
+        return False
+    if wanted is not None and not any(n in wanted and (not since or at >= since) for at, n, _ in marks):
+        return False
+    agents = agents_of(path, scan)
+    segs = segments(path, reqs, marks, compactions, agents, since, scan)
+    scan.seen.update([r["key"] for r in reqs] + [("compact", c) for c in compactions])
+    for seg in segs:
+        emit(seg)
+    if detail:
+        for a in agents:
+            emit({**a, "start": stamp(a["start"])})
+    return bool(segs) or not reqs or detail
+
+
+def main():
+    ap = Parser(prog="usage", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("skills", nargs="*", metavar="<skill>")
+    ap.add_argument("--session", metavar="<会话.jsonl>")
+    ap.add_argument("--since", metavar="YYYY-MM-DD")
+    ap.add_argument("--days", type=int, metavar="N")
+    ap.add_argument("--root", action="append", metavar="<目录>")
+    a = ap.parse_args()
+    if bool(a.skills) == bool(a.session):
+        ap.error("给 skill 名，或用 --session 给一个会话，二选一")
+    if a.since and a.days is not None:
+        ap.error("--since 和 --days 只用一个")
+    since = None
+    if a.since:
+        try:
+            since = datetime.strptime(a.since, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            ap.error(f"--since 要写成 YYYY-MM-DD：{a.since}")
+    elif a.skills:
+        since = datetime.now(timezone.utc) - timedelta(days=30 if a.days is None else a.days)
+
+    scan = Scan()
+    if a.session:
+        scan.scanned = 1
+        scan.matched = int(report(a.session, scan, detail=True))
+    else:
+        roots = a.root or [os.path.join(HOME, ".claude/projects")] + sorted(
+            glob.glob(os.path.join(HOME, ".local/share/claude-accounts/*/projects")))
+        wanted = set(a.skills)
+        for path in sorted(sessions(roots, since, scan), key=born):  # 原件先算
+            scan.scanned += 1
+            try:
+                with open(path, "rb") as f:
+                    data = f.read()
+            except OSError as e:
+                scan.skip(path, f"读不了：{e.strerror}")
+                continue
+            if not any(s.encode() in data for s in wanted):
+                continue
+            scan.matched += report(path, scan, since, wanted)
+    emit({"kind": "scan", "roots": scan.roots, "since": stamp(since), "sessions_scanned": scan.scanned,
+          "sessions_matched": scan.matched, "skipped": scan.skipped, "bad_lines": scan.bad_lines,
+          "copied_turns": scan.copied, "cache_split_assumed": scan.assumed, "multipliers": {**MULT, "cache_read": dict(sorted(scan.reads.items())), "source": SOURCE}})
+    if a.session and not scan.matched:
+        sys.stderr.write(f"usage: 读不了这个会话：{a.session}\n")
+        return 1
+    if a.skills and not scan.roots:
+        sys.stderr.write("usage: 没有一个根目录存在：" + "、".join(s["path"] for s in scan.skipped) + "\n")
+        return 1
+    if a.skills and not scan.matched:
+        sys.stderr.write(f"usage: 这段时间里没有会话调用过 {'、'.join(a.skills)}（扫了 {scan.scanned} 个会话）\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

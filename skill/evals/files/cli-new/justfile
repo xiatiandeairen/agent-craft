@@ -1,0 +1,8 @@
+check: fmt lint test
+
+fmt:
+    cargo fmt --check
+lint:
+    cargo clippy -- -D warnings
+test:
+    cargo test
