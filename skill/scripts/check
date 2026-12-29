@@ -10,7 +10,9 @@ skill 的检查项（点号前是环节，只用来分组）：
   发现·元数据    name 等于目录名（或 ~/.claude/skills、~/.agents/skills 下同名链接指向这里），1～64 个小写字母、数字或单个连字符；description 1～1024 个字符
   发现·一份源    ~/.claude/skills/<名>、~/.agents/skills/<名> 存在时解析到这个目录
   读正文·篇幅    SKILL.md 正文 ≤ 500 行；超过 100 行的附属 md（assets/ scripts/ evals/ agents/ 下的除外）前 10 行有以"目录"开头的行
-  读正文·目录    根目录的文件只有 SKILL.md；scripts/ references/ assets/ evals/ agents/ 以外的子目录，SKILL.md 里要写到它
+  读正文·目录    根目录的文件只有 SKILL.md；scripts/ references/ assets/ evals/ agents/ 以外的子目录，SKILL.md 里要写到它。
+                 仓库根就是 skill 时，给人看的仓库文件（README、AGENTS、LICENSE 等）和代码目录不算多出；这些文件和 docs/ 里的 md，
+                 SKILL.md 没链接到就不当附属 md 查篇幅、一层、孤立，链接照查
   读正文·一层    附属 md 链接到的其他附属 md，从 SKILL.md 也直达：SKILL.md 链接或写出它的路径，或它列在 SKILL.md 链接的 README.md（目录页）里、和目录页同在一个目录下
   读正文·孤立    每个附属 md（assets/ scripts/ 下的除外）都从 SKILL.md 直达（同上）；没有时 WARN
   读正文·链接    SKILL.md 和附属 md 里的相对 Markdown 链接都指向存在的文件
@@ -27,6 +29,8 @@ from pathlib import Path
 
 ROOT_DIRS = {"scripts", "references", "assets", "evals", "agents"}
 MAX_SCENARIOS = 4
+# Files a repository keeps for people and tools. They only count as repository files where the skill is the repository root.
+REPO_FILES = re.compile(r"(README|AGENTS|CLAUDE|CONTRIBUTING|CODE_OF_CONDUCT|SECURITY|RELEASING|CHANGELOG|CHANGES|LICENSE|NOTICE)([.-].*)?|justfile|Makefile", re.I)
 SPEC_BLOCKS = ("用途", "收什么", "每条的形状", "骨架")
 LINK = re.compile(r"\]\(([^)\s]+)\)")
 RESULTS = []
@@ -98,20 +102,23 @@ def check_skill(skill, repo):
 
     n = len(body.strip("\n").split("\n"))
     out("PASS" if n <= 500 else "FAIL", "读正文·篇幅", skill_md, f"正文 {n} 行")
-    mds = attached_mds(skill)
+    skill_text = skill_md.read_text(errors="replace")
+    every_md = attached_mds(skill)
+    is_repo = repo is not None and repo.resolve() == skill.resolve()
+    linked = {(skill / t).resolve() for t in links(skill_md)}
+    mds = [m for m in every_md if not (is_repo and m.resolve() not in linked and for_people(m.relative_to(skill)))]
     for md in mds:
         lines = md.read_text(errors="replace").split("\n")
         if len(lines) > 100 and not any(l.startswith("目录") for l in lines[:10]):
             out("FAIL", "读正文·篇幅", md, f"{len(lines)} 行，开头没有目录")
 
-    skill_text = skill_md.read_text(errors="replace")
     extra = [p.name for p in skill.iterdir()
              if not p.name.startswith(".") and p.name != "SKILL.md"
+             and not (is_repo and (p.is_dir() or REPO_FILES.fullmatch(p.name)))
              and not (p.is_dir() and (p.name in ROOT_DIRS or re.search(rf"(?<![\w/-]){re.escape(p.name)}/", skill_text)))]
     out("PASS" if not extra else "FAIL", "读正文·目录", skill, "" if not extra else "根目录多出（子目录要在 SKILL.md 里写到）：" + "、".join(sorted(extra)))
 
     md_set = {m.resolve() for m in mds}
-    linked = {(skill / t).resolve() for t in links(skill_md)}
     direct = linked | {m.resolve() for m in mds if m.relative_to(skill).as_posix() in skill_text}
     for index in [m for m in mds if m.name == "README.md" and m.resolve() in direct]:
         listed = {(index.parent / t).resolve() for t in links(index)}
@@ -126,7 +133,7 @@ def check_skill(skill, repo):
         if md.resolve() not in direct:
             out("WARN", "读正文·孤立", md, "从 SKILL.md 不能直达；给人看的说明可保留")
 
-    for md in [skill_md, *mds]:
+    for md in [skill_md, *every_md]:
         check_pointers(md, repo)
 
     check_evals(skill, ident, repo)
@@ -207,6 +214,11 @@ def check_spec(md):
             out("WARN", "规范·样例", md, f"{kind} 没有违例样例：见过真实违例后补，不编")
         else:
             out("PASS", "规范·样例", md, kind)
+
+
+def for_people(rel):
+    """Whether a Markdown file at the root of a skill that is a whole repository is there for people, not for the skill."""
+    return rel.parts[0] == "docs" or (len(rel.parts) == 1 and REPO_FILES.fullmatch(rel.name) is not None)
 
 
 def git_root(p):

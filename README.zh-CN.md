@@ -89,12 +89,12 @@ skill/scripts/usage <skill> --days 7     # 从本机会话记录算这个 skill 
 
 ## 工作方式
 
-1. **找场景**：一次真实做砸的会话，以及你当时想要什么。
+1. **找场景**：一次真实做砸的会话，以及你当时想要什么；再列出这次管到和没管到的使用场景。
 2. **定形态**：每件事归谁管，会影响哪些别的 skill。
 3. **写初稿**：用在哪些情形，每种要什么效果，什么不归它管。
 4. **过检查**：每句话过五条检查，再跑 `scripts/check`。
 5. **重放**：用新版重做那个场景，由你看输出。
-6. **换上**：你认可后替换旧版，并改掉提到它的地方。
+6. **换上**：你认可后替换旧版，改掉提到它的地方，并问清要不要提交。
 
 正文提到作者自己的两个工具，都没有公开：`skill-eval` 跑 `evals/` 里的场景，`hookbase` 让 skill 只在被点名时启动。没有它们就手工重放场景。
 
@@ -105,7 +105,7 @@ skill/scripts/usage <skill> --days 7     # 从本机会话记录算这个 skill 
 
 ## 参与贡献
 
-欢迎提 issue 和 PR。提交前先跑 `bats tests/usage.bats` 和 `skill/scripts/check skill`。改了 skill 的行为时，用 [`skill/evals/evals.json`](skill/evals/evals.json) 里的一个场景在改前改后各重放一次，并在 PR 里写明是哪个。
+欢迎提 issue 和 PR。提交前先跑 `bats tests` 和 `skill/scripts/check skill`。改了 skill 的行为时，用 [`skill/evals/evals.json`](skill/evals/evals.json) 里的一个场景在改前改后各重放一次，并在 PR 里写明是哪个。
 
 ## 许可
 

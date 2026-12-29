@@ -89,12 +89,12 @@ skill/scripts/usage <skill> --days 7     # context and tokens the skill used, fr
 
 ## How it works
 
-1. **Find the scenario**: a real session that went wrong, and what you wanted instead.
+1. **Find the scenario**: a real session that went wrong, and what you wanted instead; then the situations this change covers and the ones it does not.
 2. **Decide the shape**: who owns each part, and which other skills are affected.
 3. **Draft**: which situations, what result in each, and what is out of scope.
 4. **Check**: five checks on every sentence, then `scripts/check`.
 5. **Replay**: run the scenario again with the new version; you judge the output.
-6. **Switch over**: replace the old version after you agree, and update whatever mentions it.
+6. **Switch over**: replace the old version after you agree, update whatever mentions it, and settle whether to commit.
 
 The skill text mentions two tools of the author's that are not published: `skill-eval`, which runs the scenarios in `evals/`, and `hookbase`, which lets a skill start only when named. Without them, replay a scenario by hand.
 
@@ -105,7 +105,7 @@ The skill text mentions two tools of the author's that are not published: `skill
 
 ## Contributing
 
-Issues and pull requests are welcome. Run `bats tests/usage.bats` and `skill/scripts/check skill` first. If you change how the skill behaves, replay a scenario from [`skill/evals/evals.json`](skill/evals/evals.json) before and after, and say in the pull request which one.
+Issues and pull requests are welcome. Run `bats tests` and `skill/scripts/check skill` first. If you change how the skill behaves, replay a scenario from [`skill/evals/evals.json`](skill/evals/evals.json) before and after, and say in the pull request which one.
 
 ## License
 
