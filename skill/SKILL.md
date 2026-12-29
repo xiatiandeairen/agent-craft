@@ -1,6 +1,7 @@
 ---
 name: agent-craft
-description: 点名才用：写和改 skill（SKILL.md、附属文件、evals），以及给项目文档定标准的 lint 规范。
+description: 手动调用：写和改 skill（SKILL.md、附属文件、evals），以及给项目文档定标准的 lint 规范。
+disable-model-invocation: true
 ---
 
 # Agent Craft
