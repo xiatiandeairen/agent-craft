@@ -83,6 +83,7 @@ skill 由部件拼成，有哪几样就读哪几份；一样都没有的，只�
 | 要存东西：用户数据、设置、状态、缓存 | [storage.md](references/parts/storage.md) |
 | 和用户分几轮定一件事 | [rounds.md](references/parts/rounds.md) |
 | 查外部信息，给一个能押注的判断 | [research.md](references/parts/research.md) |
+| 规定了输出长什么样：模板、表格、图、要复制或打开的东西 | [display.md](references/parts/display.md) |
 
 ## 骨架
 
